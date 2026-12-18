@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `crosstalk` scan: lists every path it could not read under `NOT SCANNED` and marks the report incomplete.
 - `crosstalk` scan: reads a Codex home set by `CODEX_HOME`, Codex subagents in TOML files, commands and rules inside other plugins, instruction files in subfolders, and rules limited to some files.
 - `crosstalk` scan: finds a rule whose forcing word and skill name sit on neighbouring lines.
+- `skill-audit` skill: audits every skill Cursor, Claude Code, and Codex can load for invocation mismatches and duplicates, scores each skill, and gives a verdict without changing anything, with an inventory script and its tests.
 
 ### Changed
 
