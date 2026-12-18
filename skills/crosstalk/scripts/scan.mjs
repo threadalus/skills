@@ -7,12 +7,14 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const MAX_DEPTH = 7;
+const MAX_DEPTH = 12;
+const NESTED_DEPTH = 4;
 const COPY_SIMILARITY = 0.5;
 const TOPIC_SCORE = 0.2;
 const TOPIC_SHARED_WORDS = 3;
 const RARE_PHRASE_SKILLS = 5;
 const SKIP_DIRS = new Set(['node_modules', '.git', 'evals']);
+const BUILD_DIRS = new Set(['node_modules', 'vendor', 'dist', 'build', 'target', 'out']);
 const SKILL_ROOTS = ['.cursor/skills', '.claude/skills', '.codex/skills', '.agents/skills'];
 const PLUGIN_ROOTS = ['.cursor/plugins', '.claude/plugins', '.codex/plugins'];
 const USER_ONLY_ROOTS = ['.cursor/skills-cursor', ...PLUGIN_ROOTS];
@@ -24,12 +26,16 @@ const RULE_DIRS = ['.cursor/rules', '.claude/rules'];
 const HOOK_FILES = ['.cursor/hooks.json', '.claude/settings.json', '.claude/settings.local.json', '.codex/hooks.json'];
 const SESSION_EVENTS = /sessionstart|session_start|beforesubmitprompt|userpromptsubmit/i;
 const FORCING = /\b(always|must|never|before|first|every|required|mandatory)\b/i;
+const OWN_MODEL_RULE = /^pstack-models\.mdc?$/;
+const UNSAFE_TO_PRINT = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g;
+const UNSAFE_IN_JSON = /[\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g;
+const MISSING = new Set(['ENOENT', 'ENOTDIR', 'EISDIR']);
 const STOP = new Set(('a an and any are as at be before but by can do does each for from has have how if in into is it its '
   + 'more not of on one only or other out over run runs so than that the their them then these this to up use used uses '
   + 'user users using what when where which who why will with without you your skill skills agent agents').split(' '));
 
 function parseArgs(argv) {
-  const args = { roots: [], json: false, cwd: process.cwd(), home: homedir(), pstack: null };
+  const args = { roots: [], json: false, cwd: process.cwd(), home: homedir(), pstack: null, codexHome: process.env.CODEX_HOME ? resolve(process.env.CODEX_HOME) : null };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     if (flag === '--json') args.json = true;
@@ -37,14 +43,33 @@ function parseArgs(argv) {
     else if (flag === '--pstack') args.pstack = resolve(argv[++i]);
     else if (flag === '--cwd') args.cwd = resolve(argv[++i]);
     else if (flag === '--home') args.home = resolve(argv[++i]);
-    else throw new Error(`Unknown argument ${flag}. Use --pstack <dir>, --root <dir>, --cwd <dir>, --home <dir>, --json.`);
+    else if (flag === '--codex-home') args.codexHome = resolve(argv[++i]);
+    else throw new Error(`Unknown argument ${flag}. Use --pstack <dir>, --root <dir>, --cwd <dir>, --home <dir>, --codex-home <dir>, --json.`);
   }
   return args;
 }
 
+// Paths the current scan could not read. `scan` empties the list when it starts and returns it, so a partial scan never looks clean.
+const skipped = [];
+const skip = (path, why) => { if (!skipped.some(entry => entry.path === path)) skipped.push({ path, why }); };
+
 function read(path) {
-  try { return readFileSync(path, 'utf8'); } catch { return null; }
+  try { return readFileSync(path, 'utf8'); } catch (error) {
+    if (!MISSING.has(error.code)) skip(path, error.code || error.message);
+    return null;
+  }
 }
+
+/** The real path of something a folder listing just named, or null when it has gone since. */
+function realOf(path) {
+  try { return realpathSync(path); } catch (error) {
+    skip(path, MISSING.has(error.code) ? 'changed during the scan' : error.code || error.message);
+    return null;
+  }
+}
+
+/** Text from scanned files with control and direction characters as visible escapes, so it cannot drive the terminal. */
+export const printable = text => text.replace(UNSAFE_TO_PRINT, char => `\\x${char.charCodeAt(0).toString(16).padStart(2, '0')}`);
 
 function isDir(path) {
   try { return statSync(path).isDirectory(); } catch { return false; }
@@ -79,11 +104,15 @@ export function parseFrontmatter(text) {
 
 function walk(dir, visit, depth = 0, seen = new Set()) {
   let real;
-  try { real = realpathSync(dir); } catch { return; }
-  if (seen.has(real) || depth > MAX_DEPTH) return;
+  try { real = realpathSync(dir); } catch (error) {
+    if (!MISSING.has(error.code)) skip(dir, error.code || error.message);
+    return;
+  }
+  if (seen.has(real)) return;
+  if (depth > MAX_DEPTH) { skip(dir, `more than ${MAX_DEPTH} folders deep`); return; }
   seen.add(real);
   let entries;
-  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch (error) { skip(dir, error.code || error.message); return; }
   for (const entry of entries) {
     const path = join(dir, entry.name);
     if (isDir(path)) {
@@ -148,8 +177,10 @@ export function triggers(description) {
   return [...found];
 }
 
+const escapeRegex = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 function phrasePattern(phrase) {
-  return new RegExp(`(?<![\\w/-])${phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`, 'i');
+  return new RegExp(`(?<![\\w/-])${escapeRegex(phrase)}(?![\\w-])`, 'i');
 }
 
 function nearestVersion(path, stop) {
@@ -166,15 +197,27 @@ function nearestVersion(path, stop) {
   return null;
 }
 
+/** Instruction files below a repo root, to a fixed depth, leaving out hidden and build folders. Symlinked folders are not followed. */
+function nestedFiles(dir, names, depth = NESTED_DEPTH) {
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch (error) { skip(dir, error.code || error.message); return []; }
+  return entries.flatMap(entry => {
+    const path = join(dir, entry.name);
+    if (!entry.isDirectory()) return names.includes(entry.name) ? [path] : [];
+    return depth > 0 && !entry.name.startsWith('.') && !BUILD_DIRS.has(entry.name) ? nestedFiles(path, names, depth - 1) : [];
+  });
+}
+
 function loadSkill(path, root) {
   const text = read(path);
-  if (text === null) return null;
+  const real = text === null ? null : realOf(path);
+  if (real === null) return null;
   const { fields, body } = parseFrontmatter(text);
   const folder = basename(dirname(path));
   const name = (fields.name || folder).trim();
   return {
     name, folder, path, root,
-    real: realpathSync(path),
+    real,
     description: fields.description || '',
     byNameOnly: fields['disable-model-invocation'] === 'true',
     hash: createHash('sha256').update(text.replace(/\r\n/g, '\n')).digest('hex').slice(0, 12),
@@ -194,7 +237,10 @@ function projectDirs(cwd) {
 const holdsPstack = dir => existsSync(join(dir, 'skills', 'poteto-mode', 'SKILL.md'));
 
 /** The pstack folder to compare against: the one named, the one this script sits in, or the only one a harness installed. */
-export function findPstack(named, home, scriptDir) {
+/** A path under the user's home, and the same path under a Codex home that sits somewhere else. */
+const userPaths = (home, codexHome, sub) => [join(home, sub), ...(codexHome && sub.startsWith('.codex/') ? [join(codexHome, sub.slice('.codex/'.length))] : [])];
+
+export function findPstack(named, home, scriptDir, codexHome = null) {
   const hint = 'Pass --pstack <the folder that holds skills/poteto-mode/SKILL.md>.';
   if (named) {
     if (!holdsPstack(named)) throw new Error(`No pstack skills under ${named}. ${hint}`);
@@ -203,10 +249,10 @@ export function findPstack(named, home, scriptDir) {
   const own = resolve(scriptDir, '..', '..', '..');
   if (holdsPstack(own)) return own;
   const installs = new Map();
-  for (const root of PLUGIN_ROOTS.map(sub => join(home, sub))) {
+  for (const root of PLUGIN_ROOTS.flatMap(sub => userPaths(home, codexHome, sub))) {
     walk(root, (path, file) => {
       const dir = resolve(dirname(path), '..', '..');
-      if (file === 'SKILL.md' && basename(dirname(path)) === 'poteto-mode' && holdsPstack(dir)) installs.set(realpathSync(dir), dir);
+      if (file === 'SKILL.md' && basename(dirname(path)) === 'poteto-mode' && holdsPstack(dir)) installs.set(realOf(dir) || dir, dir);
     });
   }
   const found = [...installs.values()].sort();
@@ -217,11 +263,17 @@ export function findPstack(named, home, scriptDir) {
 
 export function scan(options) {
   const { home, cwd } = options;
-  const pstack = findPstack(options.pstack, home, dirname(fileURLToPath(import.meta.url)));
+  skipped.length = 0;
+  const codexHome = options.codexHome && resolve(options.codexHome) !== join(home, '.codex') ? resolve(options.codexHome) : null;
+  const pstack = findPstack(options.pstack, home, dirname(fileURLToPath(import.meta.url)), codexHome);
   const pstackReal = realpathSync(pstack);
+  const insidePstack = path => { const real = realOf(path); return real === null || real.startsWith(pstackReal + sep); };
   const tilde = path => (path === home || path.startsWith(home + sep) ? `~${path.slice(home.length)}` : path);
   const projects = projectDirs(cwd);
-  const places = dirs => [...projects.flatMap(dir => dirs.map(sub => join(dir, sub))), ...dirs.map(sub => join(home, sub))];
+  const inHome = sub => userPaths(home, codexHome, sub);
+  const places = dirs => [...projects.flatMap(dir => dirs.map(sub => join(dir, sub))), ...dirs.flatMap(inHome)];
+  const userRoots = USER_ONLY_ROOTS.flatMap(inHome);
+  const pluginRoots = PLUGIN_ROOTS.flatMap(inHome);
 
   const reference = [];
   walk(join(pstack, 'skills'), (path, file) => { if (file === 'SKILL.md') { const skill = loadSkill(path, pstack); if (skill) reference.push(skill); } });
@@ -229,10 +281,7 @@ export function scan(options) {
   const referenceAgents = [];
   walk(join(pstack, 'agents'), (path, file) => { if (file.endsWith('.md')) referenceAgents.push(parseFrontmatter(read(path) || '').fields.name || file.slice(0, -3)); });
 
-  const roots = [...new Set([
-    ...places(SKILL_ROOTS), ...USER_ONLY_ROOTS.map(sub => join(home, sub)),
-    ...(process.env.CODEX_HOME ? [join(process.env.CODEX_HOME, 'skills')] : []), ...options.roots,
-  ])];
+  const roots = [...new Set([...places(SKILL_ROOTS), ...userRoots, ...options.roots])];
   const scanned = [];
   const others = [];
   const seenReal = new Set(reference.map(skill => skill.real));
@@ -320,65 +369,94 @@ export function scan(options) {
 
   const names = new Set(reference.map(skill => skill.name));
   const commands = [];
-  for (const dir of places(COMMAND_DIRS)) {
-    walk(dir, (path, file) => {
-      if (!file.endsWith('.md')) return;
-      const stem = file.slice(0, -3);
-      const hit = names.has(stem) ? 'same name' : reference.map(twin => nearName(twin.name, stem) && `near ${twin.name}`).find(Boolean);
-      if (hit) commands.push({ command: `/${stem}`, path: tilde(path), why: hit });
-    });
-  }
+  const checkCommand = (path, file) => {
+    if (!file.endsWith('.md')) return;
+    const stem = file.slice(0, -3);
+    const hit = names.has(stem) ? 'same name' : reference.map(twin => nearName(twin.name, stem) && `near ${twin.name}`).find(Boolean);
+    if (hit) commands.push({ command: `/${stem}`, path: tilde(path), why: hit });
+  };
+  for (const dir of places(COMMAND_DIRS)) walk(dir, checkCommand);
+  for (const root of pluginRoots) walk(root, (path, file) => { if (basename(dirname(path)) === 'commands' && !insidePstack(path)) checkCommand(path, file); });
+
+  // Cursor and Claude Code define a subagent in a markdown file. Codex defines one in a TOML file with a `name` key.
   const agents = [];
-  for (const dir of [...places(AGENT_DIRS), ...USER_ONLY_ROOTS.map(sub => join(home, sub))]) {
+  for (const dir of [...places(AGENT_DIRS), ...userRoots]) {
     walk(dir, (path, file) => {
-      if (!file.endsWith('.md') || basename(dirname(path)) !== 'agents' || realpathSync(path).startsWith(pstackReal + sep)) return;
-      const name = parseFrontmatter(read(path) || '').fields.name || file.slice(0, -3);
+      const kind = /\.(md|toml)$/.exec(file);
+      if (!kind || basename(dirname(path)) !== 'agents' || insidePstack(path)) return;
+      const text = read(path) || '';
+      const declared = kind[1] === 'toml' ? (/^name\s*=\s*["']([^"']+)["']/m.exec(text) || [])[1] : parseFrontmatter(text).fields.name;
+      const name = declared || file.slice(0, -kind[0].length);
       if (referenceAgents.includes(name)) agents.push({ agent: name, path: tilde(path) });
     });
   }
 
-  const alwaysOnFiles = [...projects.flatMap(dir => ALWAYS_ON_FILES.map(file => join(dir, file))), ...USER_ALWAYS_ON.map(file => join(home, file))];
-  for (const dir of places(RULE_DIRS)) {
-    walk(dir, (path, file) => {
-      if (file.endsWith('.md')) alwaysOnFiles.push(path);
-      if (file.endsWith('.mdc') && parseFrontmatter(read(path) || '').fields.alwaysApply === 'true') alwaysOnFiles.push(path);
-    });
-  }
-  const strangerNames = [...new Set(strangers.map(skill => skill.name))].filter(name => name.includes('-') || name.length > 5);
+  // Each instruction file an agent can be handed, with the file patterns it is limited to. An empty scope means every session.
+  const ruleFiles = new Map();
+  const addRule = (path, file) => {
+    const fields = /\.mdc?$/.test(file) ? parseFrontmatter(read(path) || '').fields : null;
+    if (!fields) return;
+    const scope = fields.globs || fields.paths || '';
+    if (file.endsWith('.md') || fields.alwaysApply === 'true' || scope) ruleFiles.set(path, fields.alwaysApply === 'true' ? '' : scope);
+  };
+  for (const path of [...projects.flatMap(dir => ALWAYS_ON_FILES.map(file => join(dir, file))), ...USER_ALWAYS_ON.flatMap(inHome)]) ruleFiles.set(path, '');
+  const repoRoot = projects.at(-1);
+  const nested = existsSync(join(repoRoot, '.git')) ? nestedFiles(repoRoot, ALWAYS_ON_FILES) : [];
+  for (const path of nested) if (!ruleFiles.has(path)) ruleFiles.set(path, `${relative(repoRoot, dirname(path))}/`);
+  for (const dir of places(RULE_DIRS)) walk(dir, addRule);
+  for (const root of pluginRoots) walk(root, (path, file) => { if (basename(dirname(path)) === 'rules' && !insidePstack(path)) addRule(path, file); });
+
+  // A name with a hyphen, or a long name of another skill, is matched as written. A short plain name such as `how` or
+  // `correct` is an everyday word, so it counts only where the text says "skill" or writes it as `/name` or in backticks.
+  const strangerNames = [...new Set(strangers.map(skill => skill.name))];
+  const marked = (name, text) => /\bskills?\b/i.test(text) || text.includes(`\`${name}\``);
+  const slashed = (name, line) => new RegExp(`(?<![\\w/.])/${escapeRegex(name)}(?![\\w/-])`).test(line);
+  const namedIn = (name, line, around, plain) => slashed(name, line) || (phrasePattern(name).test(line) && (plain || marked(name, around)));
   const routing = [];
-  for (const path of [...new Set(alwaysOnFiles)]) {
+  let rulesRead = 0;
+  for (const [path, scope] of ruleFiles) {
     const text = read(path);
-    if (text === null || basename(path) === 'pstack-models.mdc' || basename(path) === 'pstack-models.md') continue;
-    text.split(/\r?\n/).forEach((line, index) => {
-      if (!FORCING.test(line)) return;
-      const named = strangerNames.filter(name => phrasePattern(name).test(line));
-      const pstackNamed = [...names].filter(name => (name.includes('-') || /skill|\//i.test(line)) && phrasePattern(name).test(line));
-      if (named.length || pstackNamed.length) routing.push({ path: `${tilde(path)}:${index + 1}`, line: line.trim().slice(0, 160), names: [...named, ...pstackNamed.map(name => `pstack ${name}`)] });
+    if (text === null) continue;
+    rulesRead++;
+    const ownModels = OWN_MODEL_RULE.test(basename(path));
+    const lines = text.split(/\r?\n/);
+    lines.forEach((line, index) => {
+      const around = [lines[index - 1], line, lines[index + 1]].filter(Boolean).join(' ');
+      if (!FORCING.test(around)) return;
+      const named = strangerNames.filter(name => namedIn(name, line, around, name.includes('-') || name.length > 5));
+      const pstackNamed = ownModels ? [] : [...names].filter(name => namedIn(name, line, around, name.includes('-')));
+      if (named.length || pstackNamed.length) routing.push({ path: `${tilde(path)}:${index + 1}`, scope, line: line.trim().slice(0, 160), names: [...named, ...pstackNamed.map(name => `pstack ${name}`)] });
     });
   }
 
   const hooks = [];
   const hookFiles = [...places(HOOK_FILES)];
-  for (const root of USER_ONLY_ROOTS.map(sub => join(home, sub))) walk(root, (path, file) => { if (file === 'hooks.json') hookFiles.push(path); });
+  for (const root of userRoots) walk(root, (path, file) => { if (file === 'hooks.json') hookFiles.push(path); });
   for (const path of [...new Set(hookFiles)]) {
     const text = read(path);
     if (!text) continue;
     let json;
     try { json = JSON.parse(text); } catch { continue; }
     const events = Object.keys(json.hooks || {}).filter(event => SESSION_EVENTS.test(event));
-    if (events.length) hooks.push({ path: tilde(path), events, pstack: realpathSync(path).startsWith(pstackReal + sep) || /pstack|poteto/i.test(text) });
+    if (events.length) hooks.push({ path: tilde(path), events, pstack: insidePstack(path) || /pstack|poteto/i.test(text) });
   }
 
   const version = nearestVersion(join(pstack, 'skills', 'poteto-mode', 'SKILL.md'), pstack);
   return {
     pstack: { path: tilde(pstack), version: version ? version.version : 'unknown', skills: reference.length, agents: referenceAgents },
     scanned, found: { other: strangers.length, pstackCopies: copies.length },
+    rules: { read: rulesRead, nestedDepth: NESTED_DEPTH },
+    skipped: skipped.map(entry => ({ path: tilde(entry.path), why: entry.why })),
     sameName, copies: [...installs.values()], nearName: near, claimed, topic, commands, agents, routing, hooks,
   };
 }
 
-function report(result) {
-  const out = [];
+/** The scan as JSON. JSON.stringify already escapes the low control characters. This escapes the rest. */
+export const toJson = result => JSON.stringify(result, null, 2).replace(UNSAFE_IN_JSON, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
+export function report(result) {
+  const lines = [];
+  const out = { push: (...added) => lines.push(...added.map(printable)) };
   const section = (title, rows, line, limit = 40) => {
     out.push('', `${title} (${rows.length})`);
     rows.slice(0, limit).forEach(row => out.push(`  ${line(row)}`));
@@ -388,6 +466,8 @@ function report(result) {
   out.push(`pstack ${result.pstack.version} at ${result.pstack.path}: ${result.pstack.skills} skills`);
   out.push(`scanned ${result.scanned.length} folders: ${result.scanned.join(', ') || 'none found'}`);
   out.push(`found ${result.found.other} other skills and ${result.found.pstackCopies} copies of pstack skills`);
+  out.push(`read ${result.rules.read} rule and instruction file${result.rules.read === 1 ? '' : 's'}, nested ones down to ${result.rules.nestedDepth} folders below the repo root`);
+  if (result.skipped.length) out.push(`INCOMPLETE: ${result.skipped.length} paths were not read. See NOT SCANNED.`);
   section('SAME NAME', result.sameName, row => `${row.pstack} = ${other(row.other)}`);
   section('SECOND COPY OF PSTACK', result.copies, row => `${row.install}  version ${row.version}  ${row.skills} skills`
     + `  ${row.differ.length} differ${row.differ.length ? `: ${row.differ.slice(0, 8).join(', ')}` : ''}`
@@ -399,18 +479,19 @@ function report(result) {
   section('SAME TOPIC', result.topic, row => `${row.score}  ${row.pstack} ~ ${other(row.other)}  [${row.shared.join(', ')}]`, 30);
   section('COMMAND', result.commands, row => `${row.command}  ${row.path}  (${row.why})`);
   section('SUBAGENT', result.agents, row => `${row.agent}  ${row.path}`);
-  section('ALWAYS-ON LINE THAT NAMES A SKILL', result.routing, row => `${row.path}  [${row.names.join(', ')}]  ${row.line}`);
+  section('RULE LINE THAT NAMES A SKILL', result.routing, row => `${row.path}${row.scope ? `  (only for ${row.scope})` : ''}  [${row.names.join(', ')}]  ${row.line}`);
   section('SESSION HOOK', result.hooks, row => `${row.path}  ${row.events.join(', ')}${row.pstack ? '  (pstack)' : ''}`);
-  return out.join('\n');
+  section('NOT SCANNED', result.skipped, row => `${row.path}  (${row.why})`);
+  return lines.join('\n');
 }
 
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   try {
     const options = parseArgs(process.argv.slice(2));
     const result = scan(options);
-    console.log(options.json ? JSON.stringify(result, null, 2) : report(result));
+    console.log(options.json ? toJson(result) : report(result));
   } catch (error) {
-    console.error(error.message);
+    console.error(error.message.split('\n').map(printable).join('\n'));
     process.exit(1);
   }
 }

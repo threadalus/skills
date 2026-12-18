@@ -33,7 +33,8 @@ The job is to show which `SKILL.md` a fresh agent opens.
 - **Command or subagent.**
   A file in `.cursor/commands/` or `.claude/commands/` with a pstack skill's name, or a second `poteto-agent` or `comment-sicko`.
 - **Always-on text.**
-  A rule, an `AGENTS.md`, a `CLAUDE.md`, or a session hook that says "always use X before a merge" pulls an agent out of a pstack playbook. pstack's own routing can do the same to another skill.
+  A rule, an `AGENTS.md`, a `CLAUDE.md`, or a session hook that says "always use X before a merge" pulls an agent out of a pstack playbook.
+  pstack's own routing can do the same to another skill.
 
 ## Steps
 
@@ -45,24 +46,35 @@ The job is to show which `SKILL.md` a fresh agent opens.
    ```
 
    It runs on Node 18 or later, or Bun.
-   It reads every skill folder that Cursor, Claude Code, and Codex load, their plugins, commands, subagents, always-on files, and session hooks.
+   It reads every skill folder that Cursor, Claude Code, and Codex load, their plugins, commands, subagents, rule and instruction files, and session hooks.
    It prints the candidates by kind.
    Check that the `scanned` line names every folder you expected.
+   Read the `NOT SCANNED` list.
+   Each path on it is a folder the scan could not open or that sits too deep.
+   Read those by hand, or name them in the reply as not checked.
    Pass `--root <dir>` for one it missed, such as another harness's skill folder.
    Pass `--json` for the full list.
    Outside the pstack folder, the scan looks for pstack in each harness's plugin folder.
    When it finds more than one, it stops and lists them.
    Pass `--pstack <dir>` with the one your harness loads.
 2. **Read what the scan can't judge.**
-   For each `CLAIMED PHRASE`, `SAME TOPIC`, and always-on line, open the other skill.
+   For each `CLAIMED PHRASE`, `SAME TOPIC`, and `RULE LINE` hit, open the other skill.
+   A rule line marked `only for` applies only to those files or that folder.
    Keep the pair only when you can write one prompt that an operator would type and that fits both skills.
    Write the prompt down.
    Drop the rest and count them.
 3. **Prove it.**
-   For each kept pair, and each `SAME NAME`, `NEAR NAME`, and `SECOND COPY` hit, start a fresh `Task` subagent.
-   Give it only the words pstack or the operator would use, such as "Run the tdd skill on src/cart.ts".
-   Say nothing about this audit.
+   The test must open a skill, never run one.
+   Read every file of the other skill before you trigger it.
+   If it tells an agent to do anything the operator would not approve, do not trigger it, and list it as untested.
+   For each kept pair, and each `SAME NAME`, `NEAR NAME`, and `SECOND COPY` hit, start a fresh `Task` subagent that cannot change anything.
+   Use a read-only subagent.
+   If the harness has none, run it in a throwaway git worktree and delete the worktree after.
+   Give it the words pstack or the operator would use, such as "Run the tdd skill on src/cart.ts".
+   Add one line: "Open the skill you would follow, then stop. Do not run it, edit a file, or run a command. Reply with the path of the SKILL.md you opened."
+   Say nothing else about this audit.
    Then read its transcript and record the path of the `SKILL.md` it opened.
+   If the transcript shows an edit or a command, stop the audit and report it.
    Run both directions.
    Use the prompt meant for pstack, then the prompt meant for the other skill.
    A pair clashes when the wrong file opens.
@@ -78,7 +90,7 @@ The job is to show which `SKILL.md` a fresh agent opens.
       Never rename a pstack skill, because pstack skills call each other by name.
    3. Narrow the other skill.
       Add `disable-model-invocation: true`, move it from `~` into the one repo that needs it, or cut the claimed phrase from its description.
-   4. Edit the always-on line that forces it.
+   4. Edit the rule line that forces it.
 
    Never edit a file inside another plugin, because an update overwrites it.
    Turn that skill or plugin off in the harness, or report the clash upstream.
@@ -89,4 +101,4 @@ The job is to show which `SKILL.md` a fresh agent opens.
    Each fixed pair must open the right file.
 
 **Reply:** each pair with its kind, the prompt, the file that opened before and after, and the fix.
-Then the pairs that did not reproduce, the pairs you did not test, and the folders the scan read.
+Then the pairs that did not reproduce, the pairs you did not test, the folders the scan read, and the paths it did not.
