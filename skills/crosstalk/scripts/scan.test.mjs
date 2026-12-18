@@ -101,6 +101,12 @@ test('outside pstack, the scan uses the one install it finds and stops when it f
     cpSync(options.pstack, join(options.home, '.claude/plugins/cache/pstack'), { recursive: true });
     assert.throws(() => findPstack(null, options.home, scriptDir), /Found 2 pstack installs/);
     assert.equal(findPstack(options.pstack, options.home, scriptDir), options.pstack);
+    rmSync(join(options.home, '.cursor/plugins'), { recursive: true, force: true });
+    rmSync(join(options.home, '.claude/plugins'), { recursive: true, force: true });
+    const codexCopy = join(top, 'codex-home/plugins/cache/pstack');
+    cpSync(options.pstack, codexCopy, { recursive: true });
+    assert.equal(findPstack(null, options.home, scriptDir, join(top, 'codex-home')), codexCopy);
+    assert.throws(() => findPstack(null, options.home, scriptDir), /No pstack install under/);
     assert.throws(() => findPstack(join(top, 'missing'), options.home, scriptDir), /No pstack skills under/);
   } finally {
     rmSync(top, { recursive: true, force: true });
@@ -243,6 +249,9 @@ test('the command line runs the scan and prints JSON, a report, or an error', ()
     assert.equal(json.pstack.version, '1.0.0');
     assert.ok(json.scanned.includes(join(top, 'extra')));
     assert.ok(json.commands.some(row => row.path.endsWith('codex/prompts/how.md')));
+    const fromEnv = spawnSync(process.execPath, [cli, ...where, '--json'], { encoding: 'utf8', env: { ...process.env, CODEX_HOME: join(top, 'codex') } });
+    assert.ok(JSON.parse(fromEnv.stdout).commands.some(row => row.path.endsWith('codex/prompts/how.md')));
+    assert.ok(!JSON.parse(run(...where, '--json').stdout).commands.some(row => row.path.includes('codex/prompts')));
     const text = run(...where);
     assert.equal(text.status, 0);
     assert.match(text.stdout, /^pstack 1\.0\.0 at .*: 6 skills\n[\s\S]*SAME NAME \(1\)\n {2}tdd = tdd /);
