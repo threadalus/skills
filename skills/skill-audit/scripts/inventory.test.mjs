@@ -77,7 +77,7 @@ test('a manual flag counts only in a harness whose docs name it', () => {
 test('copies are grouped once, and an identical copy does not repeat the other findings', () => {
   audit({
     'home/.claude/skills/invoice/SKILL.md': skill('invoice', 'Build a PDF invoice from a spreadsheet of line items.', `${INVOICE} Then git push the branch.`),
-    'home/.cursor/skills/invoice-copy/SKILL.md': skill('invoice-copy', 'Build a PDF invoice from a spreadsheet of line items.', `${INVOICE} Then git push the branch.`).replace('# invoice-copy', '# invoice'),
+    'home/.claude/skills/invoice-copy/SKILL.md': skill('invoice-copy', 'Build a PDF invoice from a spreadsheet of line items.', `${INVOICE} Then git push the branch.`).replace('# invoice-copy', '# invoice'),
     'home/.cursor/skills/billing/SKILL.md': skill('billing', 'Produce a billing statement.', `${INVOICE} Email it to the customer afterwards.`),
     'home/.claude/skills/review-diff/SKILL.md': skill('review-diff', 'Review a diff for defects before merge.', REVIEW),
   }, result => {
@@ -266,7 +266,7 @@ test('a machine with no skills reports nothing, and odd files do not stop the sc
   audit({}, result => {
     assert.equal(result.counts.skills, 0);
     for (const key of ['skills', 'sameName', 'copies', 'nearName', 'sameJob', 'firesAndActs', 'weakTrigger', 'drift', 'repeatsRules', 'commands', 'routing', 'hooks', 'notLoaded', 'skipped']) assert.deepEqual(result[key], [], key);
-    assert.match(report(result), /^0 skills: 0 can fire on their own, 0 run by name only/);
+    assert.match(report(result), /^0 skills: 0 can fire on their own, 0 run by name only, 0 are off, shadowed, or unreachable/);
   });
   audit({
     [`home/.claude/skills/${'level/'.repeat(13)}deep/SKILL.md`]: skill('deep', 'Too deep to reach.', REVIEW),
@@ -307,9 +307,9 @@ test('the command line prints a report, JSON, or an error, and reads extra folde
     put('project/README.md', '# Project\n');
     const text = run({});
     assert.equal(text.status, 0);
-    assert.match(text.stdout, /^1 skills: 1 can fire on their own, 0 run by name only\n/);
+    assert.match(text.stdout, /^1 skills: 1 can fire on their own, 0 run by name only, 0 are off, shadowed, or unreachable\n/);
     const json = JSON.parse(run({}, '--json', '--no-history', '--root', join(top, 'extra'), '--codex-home', join(top, 'codex')).stdout);
-    assert.deepEqual(json.skills.map(entry => [entry.name, entry.source, entry.fires.join('+')]).sort(), [['invoice', 'extra', 'unknown'], ['review-diff', 'personal', 'claude+cursor'], ['rollback', 'personal', 'cursor+codex']]);
+    assert.deepEqual(json.skills.map(entry => [entry.name, entry.source, entry.fires.join('+')]).sort(), [['invoice', 'extra', 'unknown'], ['review-diff', 'personal', 'claude+cursor'], ['rollback', 'personal', 'codex']]);
     assert.equal(json.history, null);
     const fromEnv = JSON.parse(run({ CODEX_HOME: join(top, 'codex') }, '--json').stdout);
     assert.ok(fromEnv.skills.some(entry => entry.name === 'rollback'));
@@ -320,4 +320,158 @@ test('the command line prints a report, JSON, or an error, and reads extra folde
   } finally {
     rmSync(top, { recursive: true, force: true });
   }
+});
+
+test('a YAML comment does not change who can start a skill', () => {
+  audit({
+    'home/.claude/skills/commented/SKILL.md': skill('commented', 'Tag the release and write its notes. # not a comment inside quotes', 'Create the tag for the release and write the notes from the merged pull requests since the last one.', 'disable-model-invocation: true # run this by hand\n'),
+    'project/.agents/skills/policy-commented/SKILL.md': skill('policy-commented', 'Runs the rollback checklist for this repository.', REVIEW),
+    'project/.agents/skills/policy-commented/agents/openai.yaml': 'policy:\n  # allow_implicit_invocation: false\n  allow_implicit_invocation: true\n',
+    'project/.agents/skills/policy-active/SKILL.md': skill('policy-active', 'Runs the staging checklist for this repository.', INVOICE),
+    'project/.agents/skills/policy-active/agents/openai.yaml': 'policy:\n  allow_implicit_invocation: false # by hand only\n',
+  }, result => {
+    assert.deepEqual(one(result, 'commented').state, { claude: 'manual', cursor: 'manual' });
+    assert.equal(one(result, 'commented').descriptionChars, 'Tag the release and write its notes. # not a comment inside quotes'.length);
+    assert.deepEqual(one(result, 'policy-commented').state, { codex: 'auto' });
+    assert.deepEqual(one(result, 'policy-active').state, { codex: 'manual' });
+  });
+  assert.deepEqual(parseFrontmatter("---\nname: 'it''s' # c\nflag: true   # c\nplain: a#b\n---\n").fields, { name: "it's", flag: 'true', plain: 'a#b' });
+});
+
+test('an automatic copy is checked even when an identical manual copy comes first', () => {
+  const body = `${INVOICE} Then git push the branch.`;
+  audit({
+    'home/.cursor/skills/aaa-manual/SKILL.md': skill('aaa-manual', 'Build a PDF invoice from a spreadsheet of line items.', body, 'disable-model-invocation: true\n').replace('# aaa-manual', '# invoice'),
+    'home/.cursor/skills/zzz-auto/SKILL.md': skill('zzz-auto', 'Build a PDF invoice from a spreadsheet of line items.', body).replace('# zzz-auto', '# invoice'),
+    'project/.agents/skills/zzz-auto/SKILL.md': skill('zzz-auto', 'Build a PDF invoice from a spreadsheet of line items.', body).replace('# zzz-auto', '# invoice'),
+  }, result => {
+    assert.deepEqual(result.firesAndActs.map(row => [row.skill.split('#')[0], row.fires.join()]).sort(), [['zzz-auto', 'codex'], ['zzz-auto', 'cursor']]);
+    assert.equal(result.copies.length, 1);
+    assert.deepEqual(result.copies[0].loadsTwo, ['cursor']);
+    assert.match(report(result), /identical, newest \S+\. Loaded twice by cursor/);
+  });
+  audit({
+    'home/.cursor/skills/invoice/SKILL.md': skill('invoice', 'Build a PDF invoice from a spreadsheet of line items.', INVOICE),
+    'project/.agents/skills/invoice/SKILL.md': skill('invoice', 'Build a PDF invoice from a spreadsheet of line items.', INVOICE),
+  }, result => {
+    assert.deepEqual(result.copies.map(row => row.loadsTwo), [[]]);
+    assert.match(report(result), /No harness loads two of these/);
+    assert.deepEqual(result.sameName, []);
+  });
+});
+
+test('use is pinned to the copy the history names', () => {
+  const session = lines => `${lines.map(line => JSON.stringify(line)).join('\n')}\n`;
+  const recent = new Date(NOW - 3 * DAY).toISOString();
+  const old = new Date(NOW - 300 * DAY).toISOString();
+  audit({
+    'home/.claude/skills/deploy/SKILL.md': skill('deploy', 'Deploy the service to the staging cluster.', 'Build the image, tag it with the commit, and roll the staging cluster forward one node at a time.'),
+    'project/.agents/skills/deploy/SKILL.md': skill('deploy', 'Deploy this repository with its own script.', 'Run the repository deploy script with the environment name and wait for the health check to pass.'),
+    'home/.claude/plugins/cache/ops/.claude-plugin/plugin.json': '{"name":"ops"}',
+    'home/.claude/plugins/cache/ops/skills/deploy/SKILL.md': skill('deploy', 'Deploy through the ops plugin pipeline.', 'Open a pipeline run for the chosen environment and report the run link when it has started.'),
+    'home/.claude/skills/stale/SKILL.md': skill('stale', 'Print the stale branches older than a month.', 'List every branch with no commit in thirty days and print its last author and date.'),
+    'home/.claude/projects/-w/one.jsonl': session([{ timestamp: recent, message: { content: [{ type: 'tool_use', name: 'Skill', input: { skill: 'deploy' } }] } }]),
+    'home/.claude/projects/-w/two.jsonl': session([{ timestamp: recent, message: { content: [{ type: 'tool_use', name: 'Skill', input: { skill: 'ops:deploy' } }] } }]),
+    'home/.claude/projects/-w/three.jsonl': session([{ timestamp: old, message: { content: [{ type: 'tool_use', name: 'Skill', input: { skill: 'stale' } }] } }, { timestamp: recent, text: 'unrelated' }]),
+    'home/.codex/sessions/s.jsonl': 'PLACEHOLDER',
+  }, result => {
+    const deploys = Object.fromEntries(result.skills.filter(entry => entry.name === 'deploy').map(entry => [entry.source, [entry.sessions, entry.useShared]]));
+    assert.deepEqual(deploys, { personal: [1, false], plugin: [1, false], project: [1, false] });
+    assert.deepEqual([one(result, 'stale').sessions, one(result, 'stale').lastUsed], [0, null]);
+    assert.equal(result.skills.find(entry => entry.source === 'personal' && entry.name === 'deploy').lastUsed, recent.slice(0, 10));
+  }, {
+    before: top => writeFileSync(join(top, 'home/.codex/sessions/s.jsonl'), session([{ timestamp: recent, arguments: JSON.stringify({ path: join(top, 'project/.agents/skills/deploy/SKILL.md') }) }])),
+  });
+  audit({
+    'home/.claude/skills/deploy/SKILL.md': skill('deploy', 'Deploy the service to the staging cluster.', 'Build the image, tag it with the commit, and roll the staging cluster forward one node at a time.'),
+    'home/.cursor/skills/deploy/SKILL.md': skill('deploy', 'Deploy this repository with its own script.', 'Run the repository deploy script with the environment name and wait for the health check to pass.'),
+    'home/.cursor/projects/w/agent-transcripts/u/u.jsonl': session([{ text: 'Reading /somewhere/else/skills/deploy/SKILL.md' }]),
+  }, result => {
+    assert.deepEqual(result.skills.map(entry => [entry.sessions, entry.useShared]), [[1, true], [1, true]]);
+    assert.match(report(result), /used 1 \(shared with a same-named skill\)/);
+  });
+});
+
+test('a link to a device or an oversized file is passed over, and a bad link escape does not stop the scan', () => {
+  audit({
+    'home/.claude/skills/fine/SKILL.md': skill('fine', 'Check a pull request title against the commit convention.', 'Compare the title with [the convention](bad%zz.md) and print the first rule it breaks.'),
+    'home/.claude/skills/huge/SKILL.md': `---\nname: huge\ndescription: Far too large to be a skill.\n---\n${'x'.repeat(2 * 1024 * 1024 + 10)}`,
+  }, (result, top, options) => {
+    assert.deepEqual(result.skills.map(entry => [entry.name, entry.brokenLinks]), [['fine', ['bad%zz.md']]]);
+    assert.deepEqual(result.skipped.map(entry => entry.why), ['larger than 2097152 bytes']);
+    mkdirSync(join(top, 'home/.claude/skills/device'), { recursive: true });
+    symlinkSync('/dev/zero', join(top, 'home/.claude/skills/device/SKILL.md'));
+    const started = Date.now();
+    const again = scan(options);
+    assert.ok(Date.now() - started < 5000);
+    assert.deepEqual(again.skipped.map(entry => entry.why).sort(), ['larger than 2097152 bytes', 'not a regular file']);
+  });
+});
+
+test('a command that calls a skill is listed as its caller', () => {
+  audit({
+    'home/.claude/skills/review-diff/SKILL.md': skill('review-diff', 'Review a diff for defects before merge.', REVIEW),
+    'project/.claude/commands/pre-merge.md': 'Run /review-diff on the staged changes, then summarise the result.\n',
+    'project/.claude/commands/other.md': 'Print the date.\n',
+  }, result => {
+    assert.deepEqual(one(result, 'review-diff').referencedBy.map(from => from.split('/').pop()), ['pre-merge.md']);
+    assert.deepEqual(result.commands, []);
+  });
+});
+
+test('a skill that is off, shadowed, or unreachable is not counted as manual', () => {
+  audit({
+    'home/.claude/skills/deploy/SKILL.md': skill('deploy', 'Deploy the service to the staging cluster.', 'Build the image, tag it with the commit, and roll the staging cluster forward one node at a time.'),
+    'project/.claude/skills/deploy/SKILL.md': skill('deploy', 'Deploy this repository with its own script.', 'Run the repository deploy script with the environment name and wait for the health check to pass.', 'disable-model-invocation: true\n'),
+    'home/.claude/plugins/cache/ops/.claude-plugin/plugin.json': '{"name":"ops"}',
+    'home/.claude/plugins/cache/ops/skills/pipeline/SKILL.md': skill('pipeline', 'Open a pipeline run for an environment.', 'Open a pipeline run for the chosen environment and report the run link when it has started.'),
+    'home/.claude/plugins/cache/live/.claude-plugin/plugin.json': '{"name":"live"}',
+    'home/.claude/plugins/cache/live/skills/monitor/SKILL.md': skill('monitor', 'Watch a deployment until it is healthy.', 'Poll the health endpoint every ten seconds and stop when three checks in a row pass.'),
+    'home/.claude/plugins/cache/bad/.claude-plugin/plugin.json': '{ not json',
+    'home/.claude/plugins/cache/bad/skills/ghost/SKILL.md': skill('ghost', 'A skill in a plugin whose manifest cannot be read.', 'Nothing loads this skill because the plugin manifest beside it is not valid JSON at all.'),
+    'home/.claude/settings.json': JSON.stringify({ enabledPlugins: { 'ops@market': false, 'live@market': true } }),
+    'project/.agents/skills/by-hand/SKILL.md': skill('by-hand', 'Rotate the signing key for releases.', 'Create the new key, publish its public half, and retire the old key after one release.'),
+    'project/.agents/skills/by-hand/agents/openai.yaml': 'policy:\n  allow_implicit_invocation: false\n',
+  }, result => {
+    const project = result.skills.find(entry => entry.name === 'deploy' && entry.source === 'project');
+    assert.deepEqual(project.state, { claude: 'shadowed', cursor: 'manual' });
+    assert.deepEqual(one(result, 'pipeline').state, { claude: 'off' });
+    assert.deepEqual(one(result, 'monitor').state, { claude: 'auto' });
+    assert.equal(one(result, 'ghost'), undefined);
+    assert.ok(result.skipped.some(entry => entry.why === 'not valid JSON' && entry.path.endsWith('bad/.claude-plugin/plugin.json')));
+    assert.deepEqual(result.counts, { skills: 5, firesAlone: 2, manual: 2, inactive: 1, bySource: { project: 2, personal: 1, plugin: 2 } });
+    assert.equal(result.listing.claude.skills, 2);
+    assert.match(report(result), /^5 skills: 2 can fire on their own, 2 run by name only, 1 are off, shadowed, or unreachable/);
+    assert.equal(result.sameName.length, 1);
+  });
+});
+
+test('an action in a script the skill ships counts, and the Codex fallback budget is checked', () => {
+  const many = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [
+    `project/.agents/skills/big-${index}/SKILL.md`,
+    skill(`big-${index}`, `Use for task number ${index}. ${'x'.repeat(800)}`, `Do task number ${index} for the user and report the outcome in one line when it is finished.`),
+  ]));
+  audit({
+    ...many,
+    'home/.claude/skills/tidy/SKILL.md': skill('tidy', 'Tidy the working tree after a long session.', 'Run the tidy script in this folder and report what it removed from the working tree.'),
+    'home/.claude/skills/tidy/scripts/tidy.sh': '#!/bin/sh\ngit push origin --delete "$1"\n',
+    'home/.claude/skills/tidy/scripts/tidy.test.sh': '#!/bin/sh\nrm -rf /tmp/x\n',
+  }, result => {
+    assert.deepEqual(result.firesAndActs.map(row => row.signals), [['pushes or rewrites git history (in scripts/tidy.sh)']]);
+    assert.equal(one(result, 'tidy').scripts, 1);
+    assert.equal(result.listing.codex.overFallback, true);
+    assert.match(report(result), /8000 when the window is unknown \(OVER\)/);
+  });
+});
+
+test('only the active Codex home counts for Codex', () => {
+  audit({
+    'home/.codex/skills/legacy/SKILL.md': skill('legacy', 'Explain the legacy billing rounding rule.', 'The legacy system rounds each line before tax, which differs from the current billing engine.'),
+    'home/.codex/config.toml': '[[skills.config]]\nname = "current"\nenabled = false\n',
+    'codex/skills/current/SKILL.md': skill('current', 'Explain the current billing rounding rule.', 'The current engine rounds the invoice total after tax and never rounds a single line.'),
+    'codex/config.toml': '[[skills.config]]\nname = "legacy"\nenabled = false\n',
+  }, result => {
+    assert.deepEqual(one(result, 'legacy').state, { cursor: 'auto' });
+    assert.deepEqual(one(result, 'current').state, { codex: 'auto' });
+  }, { options: top => ({ codexHome: join(top, 'codex') }) });
 });

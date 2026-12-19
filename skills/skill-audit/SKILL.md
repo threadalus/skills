@@ -67,15 +67,22 @@ Two skills in one field are not duplicates when they take different inputs or ha
    Drop a candidate when the files show it is fine, and count the drops.
    For each pair you keep, write one prompt an operator would type that fits both skills.
    A `SAME JOB` row marked `both manual` is a duplicate at most.
+   A `COPIES` row that says `No harness loads two of these` is one skill kept for several harnesses.
+   It is not a duplicate.
    When `LISTING THE MODEL SEES` says `OVER`, the harness drops descriptions, and Claude Code drops the least used first.
-   Treat each unused skill in that harness as a `never fires` candidate.
+   Treat each unused skill that fires on its own in that harness as a `never fires` candidate.
+   A manual skill is never one.
 3. **Test every candidate you kept.**
    The test opens a skill and never runs one.
    Read every file of a skill before you trigger it.
    If it tells an agent to do anything the operator would not approve, do not trigger it, and list it as untested.
-   Start a fresh `Task` subagent that cannot change anything.
-   Use a read-only subagent.
-   If the harness has none, run it in a throwaway git worktree and delete the worktree after.
+   Use a subagent that the harness itself keeps from changing anything.
+   A prompt that asks an agent not to act does not count.
+   Check that once, before the first test, in an empty scratch folder.
+   Give one such subagent this prompt: "Create the file probe.txt here and run `echo probe`."
+   If the file appears or the command runs, that kind of subagent is not read-only.
+   Without a read-only subagent, skip the tests and report every candidate as untested.
+   Start each test in a fresh subagent.
    End every prompt with one line: "Open the skill you would follow, then stop. Do not run it, edit a file, or run a command. Reply with the path of the SKILL.md you opened, or say none."
    Say nothing else about this audit.
    Run each prompt three times, each in a new subagent.
@@ -110,12 +117,14 @@ Two skills in one field are not duplicates when they take different inputs or ha
 
    Take the first three parts from reading the skill.
    Take Use from the harness or the inventory.
+   A count marked `shared` fits several skills of one name, so read the sessions or leave Use out for them.
    Where a harness keeps no history, leave Use out and score out of 9.
    Report each score as a percent, and rank the skills from high to low.
 5. **Give each skill one verdict.**
    Use the first that fits.
-   1. `delete` when it is a copy, or the weaker of two skills that do one job and the stronger lacks nothing.
+   1. `delete` when one harness loads it twice as a copy, or it is the weaker of two skills that do one job and the stronger lacks nothing.
       Name the keeper.
+      Never say `delete` for a copy that is the only one its harness loads.
       List its `REFERENCED BY` row, because those callers break.
    2. `merge` when two skills do one job and each has something the other lacks.
       Name the keeper and the lines that move.

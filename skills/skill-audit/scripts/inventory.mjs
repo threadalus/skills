@@ -13,6 +13,8 @@ const MAX_DEPTH = 12;
 const NESTED_DEPTH = 4;
 const HISTORY_DAYS = 90;
 const HISTORY_FILE_BYTES = 32 * 1024 * 1024;
+const FILE_BYTES = 2 * 1024 * 1024;
+const SCRIPTS_READ = 20;
 const COPY_SIMILARITY = 0.6;
 const TOPIC_SCORE = 0.2;
 const TOPIC_SHARED_WORDS = 3;
@@ -69,6 +71,8 @@ const ACTIONS = [
   ['sends a message', /\b(send|post)s?\s+(an?\s+|the\s+)?(e-?mail|message|comment|notification)/i],
   ['installs software', /\b(npm|pnpm|yarn|pip3?|brew|apt(-get)?|cargo)\s+(install|add)\b/i],
 ];
+// States in which a harness holds a skill's files but will not run that copy.
+const INACTIVE = new Set(['off', 'shadowed', 'unreachable']);
 const WRITE_TOOLS = /\b(Bash|Write|Edit|MultiEdit|NotebookEdit)\b/;
 const UNSAFE_TO_PRINT = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g;
 const UNSAFE_IN_JSON = /[\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g;
@@ -101,8 +105,15 @@ function parseArgs(argv) {
 const skipped = [];
 const skip = (path, why) => { if (!skipped.some(entry => entry.path === path)) skipped.push({ path, why }); };
 
-function read(path) {
-  try { return readFileSync(path, 'utf8'); } catch (error) {
+/** A file's text, or null. Only a regular file under the size limit is read, so a link to a device or a pipe cannot stall the scan. */
+function read(path, limit = FILE_BYTES) {
+  try {
+    const info = statSync(path);
+    if (info.isDirectory()) return null;
+    if (!info.isFile()) { skip(path, 'not a regular file'); return null; }
+    if (info.size > limit) { skip(path, `larger than ${limit} bytes`); return null; }
+    return readFileSync(path, 'utf8');
+  } catch (error) {
     if (!MISSING.has(error.code)) skip(path, error.code || error.message);
     return null;
   }
@@ -117,7 +128,10 @@ function realOf(path) {
 }
 
 function isDir(path) {
-  try { return statSync(path).isDirectory(); } catch { return false; }
+  try { return statSync(path).isDirectory(); } catch (error) {
+    if (!MISSING.has(error.code)) skip(path, error.code || error.message);
+    return false;
+  }
 }
 
 function readJson(path) {
@@ -136,6 +150,13 @@ function unquote(value) {
   return text;
 }
 
+/** A one-line YAML value without its quotes or its trailing comment. */
+function scalar(value) {
+  const text = value.trim();
+  const quoted = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')\s*(?:#.*)?$/.exec(text);
+  return unquote(quoted ? quoted[1] : text.replace(/(^|\s)#.*$/, ''));
+}
+
 /** Top-level `key: value` pairs of a YAML frontmatter block, with folded and literal block scalars joined to one line. */
 export function parseFrontmatter(text) {
   const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
@@ -145,13 +166,12 @@ export function parseFrontmatter(text) {
   for (let i = 0; i < lines.length; i++) {
     const pair = /^([A-Za-z][\w-]*):[ \t]*(.*)$/.exec(lines[i]);
     if (!pair) continue;
-    let value = pair[2];
-    if (/^[>|][+-]?\s*$/.test(value) || value === '') {
+    const header = scalar(pair[2]);
+    if (/^[>|][+-]?$/.test(header) || header === '') {
       const block = [];
       while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]) || lines[i + 1].trim() === '')) block.push(lines[++i].trim());
-      value = block.join(' ').trim();
-    }
-    fields[pair[1]] = unquote(value);
+      fields[pair[1]] = unquote(block.join(' ').trim());
+    } else fields[pair[1]] = header;
   }
   return { fields, body: text.slice(match[0].length), found: true };
 }
@@ -257,9 +277,12 @@ function pluginOf(path, stop, host) {
   for (let dir = skillDir; dir.length >= stop.length && dir !== dirname(dir); dir = dirname(dir)) {
     const files = [PLUGIN_MANIFESTS[host], ...Object.values(PLUGIN_MANIFESTS), 'plugin.json'].filter(Boolean).map(file => join(dir, file));
     if (!files.some(file => existsSync(file))) continue;
-    const parse = file => { try { return JSON.parse(read(file) || 'null'); } catch { return null; } };
-    const own = parse(join(dir, PLUGIN_MANIFESTS[host] || 'plugin.json')) || parse(join(dir, 'plugin.json')) || {};
+    const parse = file => { try { return JSON.parse(read(file) || 'null'); } catch { return undefined; } };
+    const hostManifest = join(dir, PLUGIN_MANIFESTS[host] || 'plugin.json');
+    const own = parse(hostManifest) || parse(join(dir, 'plugin.json')) || {};
     const name = [own, ...files.map(parse)].map(json => json && json.name).find(Boolean);
+    // The harness does not load a plugin whose own manifest it cannot parse.
+    if (parse(hostManifest) === undefined) { skip(hostManifest, 'not valid JSON'); return { name: name ? String(name) : basename(dir), loaded: false }; }
     const listed = [].concat(own.skills || []).filter(entry => typeof entry === 'string').map(entry => entry.replace(/^\.\/?/, '').replace(/\/+$/, ''));
     const scanned = host === 'cursor' && listed.length ? listed : ['skills', ...listed];
     const inside = relative(dir, skillDir).split(sep).join('/');
@@ -269,16 +292,26 @@ function pluginOf(path, stop, host) {
   return { name: null, loaded: true };
 }
 
-/** The other files in a skill's folder: how many, how big, and how many sit under `scripts`. */
+/** The other files in a skill's folder: how many, how big, and which sit under `scripts`. */
 function folderFiles(dir) {
-  const tally = { files: 0, bytes: 0, scripts: 0 };
+  const tally = { files: 0, bytes: 0, scriptPaths: [] };
   walk(dir, (path, file) => {
     if (path === join(dir, 'SKILL.md')) return;
     tally.files++;
     try { tally.bytes += statSync(path).size; } catch { /* gone since the listing */ }
-    if (relative(dir, path).split(sep)[0] === 'scripts' && !/\.test\.[a-z]+$/.test(file)) tally.scripts++;
+    if (relative(dir, path).split(sep)[0] === 'scripts' && !/\.test\.[a-z]+$/.test(file)) tally.scriptPaths.push(path);
   });
   return tally;
+}
+
+/** What a skill does outside the conversation, from its own text and from the scripts it ships. */
+function actionsIn(body, dir, scriptPaths) {
+  const found = ACTIONS.filter(([, pattern]) => pattern.test(body)).map(([label]) => label);
+  for (const path of scriptPaths.slice(0, SCRIPTS_READ)) {
+    const text = read(path) || '';
+    for (const [label, pattern] of ACTIONS) if (pattern.test(text)) found.push(`${label} (in ${relative(dir, path).split(sep).join('/')})`);
+  }
+  return found;
 }
 
 /** Relative links in a skill's markdown that point at a file its folder does not hold. */
@@ -287,7 +320,9 @@ function brokenLinks(body, dir) {
   for (const match of body.replace(/```[\s\S]*?```/g, '').matchAll(/\]\(([^)\s#]+)(?:#[^)]*)?\)/g)) {
     const target = match[1];
     if (/^[a-z][a-z0-9+.-]*:|^\/|^<|\$\{/i.test(target)) continue;
-    if (!existsSync(resolve(dir, decodeURIComponent(target)))) broken.add(target);
+    let file = target;
+    try { file = decodeURIComponent(target); } catch { /* a bad percent escape names no file */ }
+    if (!existsSync(resolve(dir, file))) broken.add(target);
   }
   return [...broken];
 }
@@ -300,26 +335,26 @@ function loadSkill(path, root) {
   if (real === null) return null;
   const { fields, body, found } = parseFrontmatter(text);
   const dir = dirname(path);
-  const folder = basename(dir);
   const description = [fields.description, fields.when_to_use].filter(Boolean).join(' ');
   const policy = read(join(dir, 'agents', 'openai.yaml')) || '';
   let modified = null;
   try { modified = statSync(path).mtime.toISOString().slice(0, 10); } catch { /* gone since the listing */ }
   const descriptionWords = words(description);
   const bodyWords = words(body);
+  const folder = folderFiles(dir);
   return {
-    name: (fields.name || folder).trim(), folder, path, real, root: root.path, hosts: root.hosts, source: root.source,
+    name: (fields.name || basename(dir)).trim(), folder: basename(dir), path, real, root: root.path, hosts: root.hosts, source: root.source,
     plugin: plugin && plugin.name,
     description, descriptionWords, bodyWords, modified,
     frontmatter: found, hasDescription: Boolean(fields.description),
     nameOnlyByFlag: fields['disable-model-invocation'] === 'true',
     hiddenFromUser: fields['user-invocable'] === 'false',
-    implicitOffInCodex: /allow_implicit_invocation\s*:\s*false/.test(policy),
+    implicitOffInCodex: /^[ \t]*allow_implicit_invocation[ \t]*:[ \t]*false[ \t]*(?:#.*)?$/m.test(policy),
     allowedTools: fields['allowed-tools'] || '', paths: fields.paths || '',
     bodyBytes: Buffer.byteLength(body), bodyLines: body.split('\n').length,
     hash: createHash('sha256').update(body.replace(/\r\n/g, '\n').trim()).digest('hex').slice(0, 12),
-    actions: ACTIONS.filter(([, pattern]) => pattern.test(body)).map(([label]) => label),
-    brokenLinks: brokenLinks(body, dir), ...folderFiles(dir),
+    actions: actionsIn(body, dir, folder.scriptPaths),
+    brokenLinks: brokenLinks(body, dir), files: folder.files, bytes: folder.bytes, scripts: folder.scriptPaths.length,
   };
 }
 
@@ -332,8 +367,8 @@ function projectDirs(cwd) {
   return dirs;
 }
 
-/** A path under the user's home, and the same path under a Codex home that sits somewhere else. */
-const userPaths = (home, codexHome, sub) => [join(home, sub), ...(codexHome && sub.startsWith('.codex/') ? [join(codexHome, sub.slice('.codex/'.length))] : [])];
+/** A path under the user's home. Codex's own files come from its active home, which `CODEX_HOME` can move. */
+const userPath = (home, codexDir, sub) => (sub.startsWith('.codex/') ? join(codexDir, sub.slice('.codex/'.length)) : join(home, sub));
 
 /** Skills switched off or made name-only in Codex's config: the `[[skills.config]]` blocks with `enabled = false`. */
 export function codexDisabled(toml) {
@@ -359,7 +394,8 @@ function states(skill, settings) {
     if (host === 'cursor') state.cursor = skill.nameOnlyByFlag ? 'manual' : 'auto';
     if (host === 'claude') {
       const override = skill.source === 'plugin' ? undefined : settings.claudeOverrides[skill.name];
-      if (override === 'off') state.claude = 'off';
+      const switches = skill.source === 'plugin' ? Object.entries(settings.claudePlugins).filter(([key]) => key === skill.plugin || key.startsWith(`${skill.plugin}@`)).map(([, on]) => on) : [];
+      if (override === 'off' || (switches.length && switches.every(on => on === false))) state.claude = 'off';
       else if (skill.nameOnlyByFlag || override === 'user-invocable-only') state.claude = skill.hiddenFromUser ? 'unreachable' : 'manual';
       else state.claude = override === 'name-only' ? 'name-only' : 'auto';
     }
@@ -371,33 +407,43 @@ function states(skill, settings) {
   return state;
 }
 
-/** How many sessions in the window opened or named each skill, read from the history each harness keeps. */
-function readHistory(home, codexHome, days, now) {
+/**
+ * Every sign of a skill in the session history each harness keeps: a path to its SKILL.md, a Skill-tool call, or a
+ * name the user typed. A line that carries its own timestamp is dated by it. Other lines take the file's date.
+ */
+function readHistory(home, codexDir, days, now) {
   const since = now - days * 24 * 60 * 60 * 1000;
-  const result = { days, files: 0, hosts: [], oldest: null, opened: new Map(), typed: new Map(), last: new Map() };
-  const add = (map, key, file) => { if (!map.has(key)) map.set(key, new Set()); map.get(key).add(file); };
+  const result = { days, files: 0, hosts: [], oldest: null, uses: [] };
   for (const root of HISTORY_ROOTS) {
     let filesHere = 0;
-    for (const dir of userPaths(home, codexHome, root.sub)) {
-      walk(dir, (path, file) => {
-        if (!file.endsWith('.jsonl') || !root.keep(path)) return;
-        let info;
-        try { info = statSync(path); } catch { return; }
-        if (info.mtimeMs < since) return;
-        if (info.size > HISTORY_FILE_BYTES) { skip(path, 'session file too large to read'); return; }
-        const text = read(path);
-        if (text === null) return;
-        filesHere++;
-        const day = info.mtime.toISOString().slice(0, 10);
-        if (!result.oldest || day < result.oldest) result.oldest = day;
-        const seen = new Set();
-        const note = (map, key) => { add(map, key, path); seen.add(key); };
-        for (const match of text.matchAll(/[/\\]([\w.-]+)[/\\]+SKILL\.md/g)) note(result.opened, `folder:${match[1]}`);
-        for (const match of text.matchAll(/\\?"skill\\?"\s*:\s*\\?"(?:[\w.-]+:)?([\w.-]+)/g)) note(result.opened, `name:${match[1]}`);
-        for (const match of text.matchAll(/<command-name>\/?(?:[\w.-]+:)?([\w.-]+)<\/command-name>/g)) note(result.typed, `name:${match[1]}`);
-        for (const key of seen) if (!result.last.has(key) || day > result.last.get(key)) result.last.set(key, day);
-      });
-    }
+    walk(userPath(home, codexDir, root.sub), (path, file) => {
+      if (!file.endsWith('.jsonl') || !root.keep(path)) return;
+      let info;
+      try { info = statSync(path); } catch (error) {
+        if (!MISSING.has(error.code)) skip(path, error.code || error.message);
+        return;
+      }
+      if (info.mtimeMs < since) return;
+      const text = read(path, HISTORY_FILE_BYTES);
+      if (text === null) return;
+      filesHere++;
+      const fileDay = info.mtime.toISOString().slice(0, 10);
+      if (!result.oldest || fileDay < result.oldest) result.oldest = fileDay;
+      const seen = new Set();
+      const note = (use, when) => {
+        const day = new Date(when).toISOString().slice(0, 10);
+        const key = JSON.stringify(use);
+        if (!seen.has(key)) { seen.add(key); result.uses.push({ ...use, file: path, host: root.host, day }); }
+      };
+      for (const line of text.split('\n')) {
+        const stamp = /"timestamp\\?"\s*:\s*\\?"(\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+-]\d{2}:?\d{2})?)/.exec(line);
+        const when = stamp && Number.isFinite(Date.parse(stamp[1])) ? Date.parse(stamp[1]) : info.mtimeMs;
+        if (when < since) continue;
+        for (const match of line.matchAll(/([^\s"'<>|\\]*\/([\w.-]+)\/SKILL\.md)/g)) note({ type: 'path', path: match[1].replace(/^~(?=\/)/, home), folder: match[2] }, when);
+        for (const match of line.matchAll(/\\?"skill\\?"\s*:\s*\\?"(?:([\w.-]+):)?([\w.-]+)/g)) note({ type: 'name', prefix: match[1] || '', name: match[2] }, when);
+        for (const match of line.matchAll(/<command-name>\/?(?:([\w.-]+):)?([\w.-]+)<\/command-name>/g)) note({ type: 'typed', prefix: match[1] || '', name: match[2] }, when);
+      }
+    });
     if (filesHere) { result.hosts.push(root.host); result.files += filesHere; }
   }
   return result;
@@ -406,23 +452,30 @@ function readHistory(home, codexHome, days, now) {
 export function scan(options) {
   const { home, cwd } = options;
   skipped.length = 0;
-  const codexHome = options.codexHome && resolve(options.codexHome) !== join(home, '.codex') ? resolve(options.codexHome) : null;
+  // Codex reads one home: `CODEX_HOME` when it is set, `~/.codex` otherwise. Cursor reads `~/.codex/skills` either way.
+  const defaultCodex = join(home, '.codex');
+  const codexDir = options.codexHome ? resolve(options.codexHome) : defaultCodex;
   const tilde = path => (path === home || path.startsWith(home + sep) ? `~${path.slice(home.length)}` : path);
   const projects = projectDirs(cwd);
-  const inHome = sub => userPaths(home, codexHome, sub);
-  const places = dirs => [...projects.flatMap(dir => dirs.map(sub => join(dir, sub))), ...dirs.flatMap(inHome)];
+  const inHome = sub => userPath(home, codexDir, sub);
+  const places = dirs => [...projects.flatMap(dir => dirs.map(sub => join(dir, sub))), ...dirs.map(inHome)];
+  const personalRoot = root => (root.sub !== '.codex/skills' || codexDir === defaultCodex
+    ? [{ path: join(home, root.sub), hosts: root.hosts, source: 'personal' }]
+    : [{ path: join(defaultCodex, 'skills'), hosts: ['cursor'], source: 'personal' }, { path: join(codexDir, 'skills'), hosts: ['codex'], source: 'personal' }]);
 
   const roots = [
     ...projects.flatMap(dir => SKILL_ROOTS.map(root => ({ path: join(dir, root.sub), hosts: root.hosts, source: 'project' }))),
-    ...SKILL_ROOTS.flatMap(root => inHome(root.sub).map(path => ({ path, hosts: root.hosts, source: 'personal' }))),
-    ...USER_ONLY_ROOTS.flatMap(root => inHome(root.sub).map(path => ({ path, hosts: root.hosts, source: root.source }))),
+    ...SKILL_ROOTS.flatMap(personalRoot),
+    ...USER_ONLY_ROOTS.map(root => ({ path: inHome(root.sub), hosts: root.hosts, source: root.source })),
     ...ADMIN_ROOTS,
     ...(options.roots || []).map(path => ({ path, hosts: [], source: 'extra' })),
   ];
 
-  const settings = { claudeOverrides: {}, codexOff: codexDisabled(inHome('.codex/config.toml').map(path => read(path) || '').join('\n')) };
+  const settings = { claudeOverrides: {}, claudePlugins: {}, codexOff: codexDisabled(read(join(codexDir, 'config.toml')) || '') };
   for (const file of [join(home, '.claude/settings.json'), ...[...projects].reverse().flatMap(dir => CLAUDE_SETTINGS.map(sub => join(dir, sub)))]) {
-    Object.assign(settings.claudeOverrides, (readJson(file) || {}).skillOverrides || {});
+    const json = readJson(file) || {};
+    Object.assign(settings.claudeOverrides, json.skillOverrides || {});
+    Object.assign(settings.claudePlugins, json.enabledPlugins || {});
   }
 
   const scanned = [];
@@ -447,21 +500,28 @@ export function scan(options) {
   skills.forEach((skill, index) => {
     skill.id = index + 1;
     skill.state = states(skill, settings);
+  });
+  // Claude Code runs the personal copy of a name and not the project copy. Plugin copies keep their own prefix.
+  const personalInClaude = new Set(skills.filter(skill => skill.source === 'personal' && skill.state.claude && skill.state.claude !== 'off').map(skill => skill.name));
+  for (const skill of skills) {
+    if (skill.source === 'project' && skill.state.claude && skill.state.claude !== 'off' && personalInClaude.has(skill.name)) skill.state.claude = 'shadowed';
     skill.fires = Object.keys(skill.state).filter(host => ['auto', 'name-only'].includes(skill.state[host]));
     if (!skill.hosts.length) skill.fires = skill.nameOnlyByFlag ? [] : ['unknown'];
-  });
+  }
   const firesAlone = skill => skill.fires.length > 0;
-  const live = skill => !Object.values(skill.state).length || Object.values(skill.state).some(state => state !== 'off');
+  const live = skill => !Object.values(skill.state).length || Object.values(skill.state).some(state => !INACTIVE.has(state));
   const sharedHosts = (a, b) => (a.hosts.length && b.hosts.length ? a.hosts.filter(host => b.hosts.includes(host)) : ['unknown']);
-  const clashHosts = (a, b) => sharedHosts(a, b).filter(host => host === 'unknown' || (a.state[host] !== 'off' && b.state[host] !== 'off'));
+  const clashHosts = (a, b) => sharedHosts(a, b).filter(host => host === 'unknown' || (!INACTIVE.has(a.state[host]) && !INACTIVE.has(b.state[host])));
   const bothFireIn = (a, b) => clashHosts(a, b).filter(host => host === 'unknown' ? firesAlone(a) && firesAlone(b) : a.fires.includes(host) && b.fires.includes(host));
   const label = skill => `${skill.name}#${skill.id}`;
   const allPairs = [];
   for (let i = 0; i < skills.length; i++) for (let j = i + 1; j < skills.length; j++) if (live(skills[i]) && live(skills[j])) allPairs.push([skills[i], skills[j]]);
-  // Identical copies would repeat every other finding once per copy, so only the first copy stands for them after COPIES.
-  const firstWithBody = new Map();
-  for (const skill of skills) if (!firstWithBody.has(skill.hash)) firstWithBody.set(skill.hash, skill.id);
-  const stands = skill => firstWithBody.get(skill.hash) === skill.id;
+  // Identical copies in the same harnesses and the same state would repeat every other finding once per copy, so the
+  // first of them stands for the rest after COPIES. A copy in another harness or another state stands for itself.
+  const sameAs = skill => `${skill.hash}|${skill.hosts.join()}|${Object.values(skill.state).join()}`;
+  const firstLike = new Map();
+  for (const skill of skills) if (!firstLike.has(sameAs(skill))) firstLike.set(sameAs(skill), skill.id);
+  const stands = skill => firstLike.get(sameAs(skill)) === skill.id;
   const pairs = allPairs.filter(([a, b]) => stands(a) && stands(b));
 
   // Copies: the same body, or bodies that share most of their words, whatever the two are called.
@@ -479,6 +539,7 @@ export function scan(options) {
   }
   const copies = [...copyGroups.values()].filter(members => members.length > 1).map(members => ({
     skills: members.map(label),
+    loadsTwo: ['claude', 'cursor', 'codex'].filter(host => members.filter(member => member.state[host] && !INACTIVE.has(member.state[host])).length > 1),
     identical: members.every(member => member.hash === members[0].hash),
     newest: label([...members].sort((a, b) => String(b.modified).localeCompare(String(a.modified)))[0]),
   }));
@@ -486,7 +547,7 @@ export function scan(options) {
 
   // Same name: what each harness that loads both does with the pair, where its docs say.
   const byName = new Map();
-  for (const skill of skills.filter(live)) byName.set(skill.name, [...(byName.get(skill.name) || []), skill]);
+  for (const skill of skills.filter(skill => live(skill) || Object.values(skill.state).includes('shadowed'))) byName.set(skill.name, [...(byName.get(skill.name) || []), skill]);
   const sameName = [];
   for (const [name, members] of byName) {
     if (members.length < 2) continue;
@@ -543,7 +604,7 @@ export function scan(options) {
 
   // An automatic skill the model cannot match, by a reason that does not depend on wording taste.
   const weakTrigger = [];
-  for (const skill of skills.filter(skill => live(skill) && stands(skill))) {
+  for (const skill of skills.filter(skill => stands(skill) && (live(skill) || Object.values(skill.state).includes('unreachable')))) {
     const reasons = [];
     if (Object.values(skill.state).includes('unreachable')) reasons.push('manual and hidden from the user in Claude Code, so nothing can start it');
     if (firesAlone(skill)) {
@@ -574,7 +635,7 @@ export function scan(options) {
     listing[host] = {
       skills: listed.length, chars,
       budgets: share ? WINDOWS.map(tokens => ({ window: tokens, chars: Math.round(tokens * share * CHARS_PER_TOKEN), over: chars > tokens * share * CHARS_PER_TOKEN })) : [],
-      ...(host === 'codex' ? { fallbackChars: CODEX_LISTING_FALLBACK_CHARS } : {}),
+      ...(host === 'codex' ? { fallbackChars: CODEX_LISTING_FALLBACK_CHARS, overFallback: chars > CODEX_LISTING_FALLBACK_CHARS } : {}),
       largest: [...listed].sort((a, b) => cost(b) - cost(a)).slice(0, 5).map(skill => `${label(skill)} ${cost(skill)}`),
     };
   }
@@ -582,7 +643,12 @@ export function scan(options) {
   // Rule and instruction files: lines that force a skill, and skills whose body repeats a file every session already loads.
   const names = [...new Set(skills.map(skill => skill.name))];
   const commands = [];
-  const checkCommand = (path, file) => { if (file.endsWith('.md') && names.includes(file.slice(0, -3))) commands.push({ command: `/${file.slice(0, -3)}`, path: tilde(path) }); };
+  const commandFiles = [];
+  const checkCommand = (path, file) => {
+    if (!file.endsWith('.md')) return;
+    commandFiles.push(path);
+    if (names.includes(file.slice(0, -3))) commands.push({ command: `/${file.slice(0, -3)}`, path: tilde(path) });
+  };
   for (const dir of places(COMMAND_DIRS)) walk(dir, checkCommand);
   const ruleFiles = new Map();
   const addRule = (path, file) => {
@@ -591,7 +657,7 @@ export function scan(options) {
     const scope = fields.globs || fields.paths || '';
     if (file.endsWith('.md') || fields.alwaysApply === 'true' || scope) ruleFiles.set(path, fields.alwaysApply === 'true' ? '' : scope);
   };
-  for (const path of [...projects.flatMap(dir => ALWAYS_ON_FILES.map(file => join(dir, file))), ...USER_ALWAYS_ON.flatMap(inHome)]) ruleFiles.set(path, '');
+  for (const path of [...projects.flatMap(dir => ALWAYS_ON_FILES.map(file => join(dir, file))), ...USER_ALWAYS_ON.map(inHome)]) ruleFiles.set(path, '');
   const repoRoot = projects.at(-1);
   const nested = existsSync(join(repoRoot, '.git')) ? nestedFiles(repoRoot, ALWAYS_ON_FILES) : [];
   for (const path of nested) if (!ruleFiles.has(path)) ruleFiles.set(path, `${relative(repoRoot, dirname(path))}/`);
@@ -633,7 +699,10 @@ export function scan(options) {
 
   // What else names each skill. A skill other skills call cannot go without breaking them.
   const referencedBy = new Map();
-  const texts = skills.filter(stands).map(skill => ({ from: label(skill), name: skill.name, lines: (read(skill.path) || '').split(/\r?\n/) }));
+  const texts = [
+    ...skills.filter(stands).map(skill => ({ from: label(skill), name: skill.name, lines: (read(skill.path) || '').split(/\r?\n/) })),
+    ...commandFiles.map(path => ({ from: tilde(path), name: null, lines: (read(path) || '').split(/\r?\n/) })),
+  ];
   for (const skill of skills) {
     const callers = texts.filter(other => other.name !== skill.name && other.lines.some(line => refersTo(skill.name, line))).map(other => other.from);
     const rules = routing.filter(row => row.names.includes(skill.name)).map(row => row.path);
@@ -642,22 +711,43 @@ export function scan(options) {
 
   const hooks = [];
   const hookFiles = [...places(HOOK_FILES)];
-  for (const root of USER_ONLY_ROOTS.flatMap(entry => inHome(entry.sub))) walk(root, (path, file) => { if (file === 'hooks.json') hookFiles.push(path); });
+  for (const root of USER_ONLY_ROOTS.map(entry => inHome(entry.sub))) walk(root, (path, file) => { if (file === 'hooks.json') hookFiles.push(path); });
   for (const path of [...new Set(hookFiles)]) {
     const json = readJson(path);
     const events = Object.keys((json && json.hooks) || {}).filter(event => SESSION_EVENTS.test(event));
     if (events.length) hooks.push({ path: tilde(path), events });
   }
 
-  const history = options.history === false ? null : readHistory(home, codexHome, options.days || HISTORY_DAYS, options.now || Date.now());
-  // A session counts once for a skill, whether the model opened it, read its file, or the user typed its name.
-  const filesFor = (skill, map) => [...(map.get(`name:${skill.name}`) || []), ...(map.get(`folder:${skill.folder}`) || [])];
-  const sessionsOf = skill => new Set([...filesFor(skill, history.opened), ...filesFor(skill, history.typed)]).size;
-  const typedOf = skill => new Set(filesFor(skill, history.typed)).size;
+  // Use is pinned to one skill where the history allows it: an exact path, a plugin prefix, or the harness that wrote
+  // the session. Evidence that fits several skills is counted for each and marked as shared.
+  const history = options.history === false ? null : readHistory(home, codexDir, options.days || HISTORY_DAYS, options.now || Date.now());
+  const use = new Map(skills.map(skill => [skill.id, { files: new Set(), typed: new Set(), last: null, shared: false }]));
+  if (history) {
+    const byPath = new Map(skills.flatMap(skill => [[skill.path, skill], [skill.real, skill]]));
+    for (const seen of history.uses) {
+      let targets;
+      if (seen.type === 'path') targets = byPath.has(seen.path) ? [byPath.get(seen.path)] : skills.filter(skill => skill.folder === seen.folder);
+      else {
+        const named = skills.filter(skill => skill.name === seen.name && (!skill.hosts.length || skill.hosts.includes(seen.host)));
+        // Claude Code calls a plugin's skill as `plugin:name`, so a bare name there is not a plugin's skill.
+        const narrowed = seen.prefix ? named.filter(skill => skill.plugin === seen.prefix) : seen.host === 'claude' ? named.filter(skill => skill.source !== 'plugin') : [];
+        targets = narrowed.length ? narrowed : named;
+      }
+      for (const skill of targets) {
+        const record = use.get(skill.id);
+        record.files.add(seen.file);
+        if (seen.type === 'typed') record.typed.add(seen.file);
+        if (!record.last || seen.day > record.last) record.last = seen.day;
+        if (targets.length > 1) record.shared = true;
+      }
+    }
+  }
+  const inactive = skill => Object.values(skill.state).length > 0 && !live(skill);
 
   return {
     scanned, counts: {
-      skills: skills.length, firesAlone: skills.filter(firesAlone).length, manual: skills.filter(skill => !firesAlone(skill)).length,
+      skills: skills.length, firesAlone: skills.filter(firesAlone).length,
+      manual: skills.filter(skill => !firesAlone(skill) && !inactive(skill)).length, inactive: skills.filter(inactive).length,
       bySource: Object.fromEntries([...new Set(skills.map(skill => skill.source))].map(source => [source, skills.filter(skill => skill.source === source).length])),
     },
     rules: { read: rulesRead, nestedDepth: NESTED_DEPTH },
@@ -668,8 +758,8 @@ export function scan(options) {
       state: skill.state, fires: skill.fires, hiddenFromUser: skill.hiddenFromUser, paths: skill.paths, allowedTools: skill.allowedTools,
       descriptionChars: skill.description.length, listing: skill.listing || {}, listingChars: Math.max(0, ...Object.values(skill.listing || {})), bodyLines: skill.bodyLines, bodyBytes: skill.bodyBytes,
       files: skill.files, fileBytes: skill.bytes, scripts: skill.scripts, brokenLinks: skill.brokenLinks, modified: skill.modified,
-      sessions: history ? sessionsOf(skill) : null, typed: history ? typedOf(skill) : null,
-      lastUsed: history ? [history.last.get(`name:${skill.name}`), history.last.get(`folder:${skill.folder}`)].filter(Boolean).sort().at(-1) || null : null,
+      sessions: history ? use.get(skill.id).files.size : null, typed: history ? use.get(skill.id).typed.size : null,
+      lastUsed: history ? use.get(skill.id).last : null, useShared: history ? use.get(skill.id).shared : null,
       referencedBy: referencedBy.get(skill.id) || [],
     })),
     sameName, copies, nearName: nearNames, sameJob, firesAndActs, weakTrigger, drift, repeatsRules: repeats, commands, routing, hooks, notLoaded,
@@ -689,7 +779,7 @@ export function report(result) {
     if (rows.length > limit) out.push(`  ... ${rows.length - limit} more. Run with --json for all of them.`);
   };
   const { counts, history } = result;
-  out.push(`${counts.skills} skills: ${counts.firesAlone} can fire on their own, ${counts.manual} run by name only`);
+  out.push(`${counts.skills} skills: ${counts.firesAlone} can fire on their own, ${counts.manual} run by name only, ${counts.inactive} are off, shadowed, or unreachable`);
   out.push(`sources: ${Object.entries(counts.bySource).map(([source, count]) => `${count} ${source}`).join(', ') || 'none'}`);
   out.push(`scanned ${result.scanned.length} folders: ${result.scanned.join(', ') || 'none found'}`);
   out.push(`read ${result.rules.read} rule and instruction file${result.rules.read === 1 ? '' : 's'}, nested ones down to ${result.rules.nestedDepth} folders below the repo root`);
@@ -701,14 +791,15 @@ export function report(result) {
 
   section('LISTING THE MODEL SEES', Object.entries(result.listing), ([host, row]) => `${host}: ${row.skills} skills, ${row.chars} characters`
     + row.budgets.map(budget => `. Budget at a ${budget.window >= 1e6 ? `${budget.window / 1e6}M` : `${budget.window / 1e3}K`} window is about ${budget.chars}${budget.over ? ' (OVER)' : ''}`).join('')
-    + (row.fallbackChars ? `. ${row.fallbackChars} when the window is unknown` : '')
+    + (row.fallbackChars ? `. ${row.fallbackChars} when the window is unknown${row.overFallback ? ' (OVER)' : ''}` : '')
     + `. Largest: ${row.largest.join(', ')}`);
-  const fires = skill => (skill.fires.length ? `auto in ${skill.fires.join('+')}` : 'manual');
-  const used = skill => (skill.sessions === null ? '' : `  used ${skill.sessions}${skill.lastUsed ? ` (last ${skill.lastUsed})` : ''}`);
+  const fires = skill => (skill.fires.length ? `auto in ${skill.fires.join('+')}`
+    : Object.values(skill.state).length && Object.values(skill.state).every(state => ['off', 'shadowed', 'unreachable'].includes(state)) ? [...new Set(Object.values(skill.state))].join('+') : 'manual');
+  const used = skill => (skill.sessions === null ? '' : `  used ${skill.sessions}${skill.useShared ? ' (shared with a same-named skill)' : ''}${skill.lastUsed ? ` (last ${skill.lastUsed})` : ''}`);
   section('SKILLS', result.skills, skill => `${skill.name}#${skill.id}  ${skill.source}${skill.plugin ? `:${skill.plugin}` : ''}  ${fires(skill)}`
     + `  listing ${skill.listingChars}  body ${skill.bodyLines} lines  files ${skill.files}${used(skill)}  ${skill.path}`, 300);
   section('SAME NAME', result.sameName, row => `${row.skills.join(' = ')}  ${row.notes.join(' ')}`);
-  section('COPIES', result.copies, row => `${row.skills.join(' = ')}  ${row.identical ? 'identical' : 'near copies'}, newest ${row.newest}`);
+  section('COPIES', result.copies, row => `${row.skills.join(' = ')}  ${row.identical ? 'identical' : 'near copies'}, newest ${row.newest}. ${row.loadsTwo.length ? `Loaded twice by ${row.loadsTwo.join(', ')}` : 'No harness loads two of these'}`);
   section('NEAR NAME', result.nearName, row => `${row.a} ~ ${row.b}  (${row.why})`);
   section('SAME JOB', result.sameJob, row => `${row.a} ~ ${row.b}  ${row.risk}  ${row.phrases.length ? `shares "${row.phrases.join('", "')}"` : `score ${row.score}`}  [${row.shared.join(', ')}]`);
   section('FIRES ALONE AND ACTS', result.firesAndActs, row => `${row.skill}  auto in ${row.fires.join('+')}  ${row.signals.join('; ')}`);
