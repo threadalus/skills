@@ -245,19 +245,28 @@ export function triggers(description) {
 const escapeRegex = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const phrasePattern = phrase => new RegExp(`(?<![\\w/-])${escapeRegex(phrase)}(?![\\w-])`, 'i');
 
-/** The nearest plugin or package manifest above a path, for a plugin's name. */
-function pluginOf(path, stop) {
-  for (let dir = dirname(path); dir.length >= stop.length && dir !== dirname(dir); dir = dirname(dir)) {
-    for (const manifest of ['.cursor-plugin/plugin.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json', 'plugin.json']) {
-      const text = read(join(dir, manifest));
-      if (!text) continue;
-      try {
-        const json = JSON.parse(text);
-        if (json.name) return String(json.name);
-      } catch { /* not a manifest */ }
-    }
+const PLUGIN_MANIFESTS = { claude: '.claude-plugin/plugin.json', cursor: '.cursor-plugin/plugin.json', codex: '.codex-plugin/plugin.json' };
+
+/**
+ * The plugin a skill file sits in, and whether the harness loads skills from that folder. Each harness reads its own
+ * manifest. Without a `skills` key it scans `skills/`. With one, Claude Code scans the listed folders as well as
+ * `skills/`, and Cursor scans the listed folders instead of it.
+ */
+function pluginOf(path, stop, host) {
+  const skillDir = dirname(path);
+  for (let dir = skillDir; dir.length >= stop.length && dir !== dirname(dir); dir = dirname(dir)) {
+    const files = [PLUGIN_MANIFESTS[host], ...Object.values(PLUGIN_MANIFESTS), 'plugin.json'].filter(Boolean).map(file => join(dir, file));
+    if (!files.some(file => existsSync(file))) continue;
+    const parse = file => { try { return JSON.parse(read(file) || 'null'); } catch { return null; } };
+    const own = parse(join(dir, PLUGIN_MANIFESTS[host] || 'plugin.json')) || parse(join(dir, 'plugin.json')) || {};
+    const name = [own, ...files.map(parse)].map(json => json && json.name).find(Boolean);
+    const listed = [].concat(own.skills || []).filter(entry => typeof entry === 'string').map(entry => entry.replace(/^\.\/?/, '').replace(/\/+$/, ''));
+    const scanned = host === 'cursor' && listed.length ? listed : ['skills', ...listed];
+    const inside = relative(dir, skillDir).split(sep).join('/');
+    const loaded = scanned.some(folder => folder === '' || inside === folder || inside.startsWith(`${folder}/`)) || (inside === '' && !existsSync(join(dir, 'skills')));
+    return { name: name ? String(name) : basename(dir), loaded };
   }
-  return null;
+  return { name: null, loaded: true };
 }
 
 /** The other files in a skill's folder: how many, how big, and how many sit under `scripts`. */
@@ -284,6 +293,8 @@ function brokenLinks(body, dir) {
 }
 
 function loadSkill(path, root) {
+  const plugin = root.source === 'plugin' ? pluginOf(path, root.path, root.hosts[0]) : null;
+  if (plugin && !plugin.loaded) return { notLoaded: path };
   const text = read(path);
   const real = text === null ? null : realOf(path);
   if (real === null) return null;
@@ -298,7 +309,7 @@ function loadSkill(path, root) {
   const bodyWords = words(body);
   return {
     name: (fields.name || folder).trim(), folder, path, real, root: root.path, hosts: root.hosts, source: root.source,
-    plugin: root.source === 'plugin' ? pluginOf(path, root.path) : null,
+    plugin: plugin && plugin.name,
     description, descriptionWords, bodyWords, modified,
     frontmatter: found, hasDescription: Boolean(fields.description),
     nameOnlyByFlag: fields['disable-model-invocation'] === 'true',
@@ -416,6 +427,7 @@ export function scan(options) {
 
   const scanned = [];
   const skills = [];
+  const notLoaded = [];
   const seenReal = new Map();
   for (const root of roots) {
     if (!isDir(root.path)) continue;
@@ -424,6 +436,7 @@ export function scan(options) {
       if (file !== 'SKILL.md') return;
       const skill = loadSkill(path, root);
       if (!skill) return;
+      if (skill.notLoaded) { notLoaded.push(tilde(path)); return; }
       const first = seenReal.get(skill.real);
       if (first) { first.hosts = [...new Set([...first.hosts, ...skill.hosts])]; return; }
       if (skill.source !== 'project' && path.includes(`${sep}.system${sep}`)) skill.source = 'built-in';
@@ -659,7 +672,7 @@ export function scan(options) {
       lastUsed: history ? [history.last.get(`name:${skill.name}`), history.last.get(`folder:${skill.folder}`)].filter(Boolean).sort().at(-1) || null : null,
       referencedBy: referencedBy.get(skill.id) || [],
     })),
-    sameName, copies, nearName: nearNames, sameJob, firesAndActs, weakTrigger, drift, repeatsRules: repeats, commands, routing, hooks,
+    sameName, copies, nearName: nearNames, sameJob, firesAndActs, weakTrigger, drift, repeatsRules: repeats, commands, routing, hooks, notLoaded,
     skipped: skipped.map(entry => ({ path: tilde(entry.path), why: entry.why })),
   };
 }
@@ -683,6 +696,7 @@ export function report(result) {
   out.push(history
     ? `use: ${history.sessions} session file${history.sessions === 1 ? '' : 's'} from the last ${history.days} days${history.hosts.length ? ` (${history.hosts.join(', ')}), oldest ${history.oldest}` : ''}. A count of 0 means no file named the skill.`
     : 'use: not read (--no-history)');
+  if (result.notLoaded.length) out.push(`left out ${result.notLoaded.length} skill files in plugin folders the harness does not scan. --json lists them.`);
   if (result.skipped.length) out.push(`INCOMPLETE: ${result.skipped.length} paths were not read. See NOT SCANNED.`);
 
   section('LISTING THE MODEL SEES', Object.entries(result.listing), ([host, row]) => `${host}: ${row.skills} skills, ${row.chars} characters`

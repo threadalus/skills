@@ -110,6 +110,25 @@ test('the same name is reported with what each harness does about it', () => {
   assert.equal(nearName('tdd', 'test-driven-development'), 'one is the initials of the other');
 });
 
+test('only the plugin folders a harness scans are counted', () => {
+  const plugin = root => ({
+    [`${root}/.claude-plugin/plugin.json`]: '{"name":"figgy","skills":["./more-skills/"]}',
+    [`${root}/.cursor-plugin/plugin.json`]: '{"name":"figgy","skills":"./skills-alt/"}',
+    [`${root}/skills/draw/SKILL.md`]: skill('draw', 'Draw a diagram from a list of boxes and arrows.', 'Lay the boxes out in a grid, route each arrow, and export the diagram as an image file.'),
+    [`${root}/more-skills/trace/SKILL.md`]: skill('trace', 'Trace an image into vector shapes for editing.', 'Find the edges in the image, fit curves to them, and save the shapes as a vector file.'),
+    [`${root}/skills-alt/draw/SKILL.md`]: skill('draw', 'Draw a diagram from a list of boxes and arrows.', 'Lay the boxes out in a grid, route each arrow, and export the diagram as an image file.'),
+    [`${root}/notes/scratch/SKILL.md`]: skill('scratch', 'Scratch notes that no harness should load.', 'These notes are drafts and nothing in them is an instruction for any agent to follow.'),
+  });
+  audit({ ...plugin('home/.claude/plugins/cache/figgy'), ...plugin('home/.cursor/plugins/cache/figgy') }, result => {
+    const loaded = result.skills.map(entry => `${entry.hosts.join('+')} ${entry.path.split('/figgy/')[1]}`).sort();
+    assert.deepEqual(loaded, ['claude more-skills/trace/SKILL.md', 'claude skills/draw/SKILL.md', 'cursor skills-alt/draw/SKILL.md']);
+    assert.equal(result.notLoaded.length, 5);
+    assert.deepEqual(result.copies.map(row => row.identical), [true]);
+    assert.ok(result.skills.every(entry => entry.plugin === 'figgy'));
+    assert.match(report(result), /left out 5 skill files in plugin folders the harness does not scan/);
+  });
+});
+
 test('a skill that fires alone and acts is flagged, and a manual one is not', () => {
   audit({
     'home/.claude/skills/ship/SKILL.md': skill('ship', 'Ship the current branch when the user says it is ready.', 'Run the tests. Then git push the branch and run gh pr merge on the pull request.'),
@@ -246,7 +265,7 @@ test('a skill that repeats a file every session already loads is listed', () => 
 test('a machine with no skills reports nothing, and odd files do not stop the scan', () => {
   audit({}, result => {
     assert.equal(result.counts.skills, 0);
-    for (const key of ['skills', 'sameName', 'copies', 'nearName', 'sameJob', 'firesAndActs', 'weakTrigger', 'drift', 'repeatsRules', 'commands', 'routing', 'hooks', 'skipped']) assert.deepEqual(result[key], [], key);
+    for (const key of ['skills', 'sameName', 'copies', 'nearName', 'sameJob', 'firesAndActs', 'weakTrigger', 'drift', 'repeatsRules', 'commands', 'routing', 'hooks', 'notLoaded', 'skipped']) assert.deepEqual(result[key], [], key);
     assert.match(report(result), /^0 skills: 0 can fire on their own, 0 run by name only/);
   });
   audit({
