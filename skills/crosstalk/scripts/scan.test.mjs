@@ -300,7 +300,7 @@ test('a SKILL.md that is a device or an oversized file is listed and not read', 
     const result = scan(options);
     const why = Object.fromEntries(result.skipped.map(entry => [entry.path.split('/').at(-2), entry.why]));
     assert.equal(why.endless, 'not a regular file');
-    assert.match(why.huge, /^larger than \d+ bytes$/);
+    assert.equal(why.huge, 'larger than 2097152 bytes');
     assert.ok(!result.sameName.some(pair => pair.other.path.includes('huge')));
     assert.match(report(result), /NOT SCANNED/);
   } finally {
