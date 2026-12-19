@@ -290,3 +290,20 @@ test('a SKILL.md link that points nowhere is passed over', () => {
     rmSync(top, { recursive: true, force: true });
   }
 });
+
+test('a SKILL.md that is a device or an oversized file is listed and not read', () => {
+  const { top, options } = plant();
+  try {
+    put(join(options.home, '.claude/skills/endless/.keep'), '');
+    symlinkSync('/dev/zero', join(options.home, '.claude/skills/endless/SKILL.md'));
+    put(join(options.home, '.claude/skills/huge/SKILL.md'), `---\nname: tdd\ndescription: An oversized file.\n---\n${'x'.repeat(2 * 1024 * 1024)}`);
+    const result = scan(options);
+    const why = Object.fromEntries(result.skipped.map(entry => [entry.path.split('/').at(-2), entry.why]));
+    assert.equal(why.endless, 'not a regular file');
+    assert.match(why.huge, /^larger than \d+ bytes$/);
+    assert.ok(!result.sameName.some(pair => pair.other.path.includes('huge')));
+    assert.match(report(result), /NOT SCANNED/);
+  } finally {
+    rmSync(top, { recursive: true, force: true });
+  }
+});

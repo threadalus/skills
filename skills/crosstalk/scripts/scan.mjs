@@ -29,6 +29,7 @@ const FORCING = /\b(always|must|never|before|first|every|required|mandatory)\b/i
 const OWN_MODEL_RULE = /^pstack-models\.mdc?$/;
 const UNSAFE_TO_PRINT = /[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g;
 const UNSAFE_IN_JSON = /[\u007F-\u009F\u202A-\u202E\u2066-\u2069]/g;
+const FILE_BYTES = 2 * 1024 * 1024;
 const MISSING = new Set(['ENOENT', 'ENOTDIR', 'EISDIR']);
 const STOP = new Set(('a an and any are as at be before but by can do does each for from has have how if in into is it its '
   + 'more not of on one only or other out over run runs so than that the their them then these this to up use used uses '
@@ -53,8 +54,15 @@ function parseArgs(argv) {
 const skipped = [];
 const skip = (path, why) => { if (!skipped.some(entry => entry.path === path)) skipped.push({ path, why }); };
 
+/** The text of a regular file no larger than the limit. A device, a pipe, or an oversized file is listed and not read. */
 function read(path) {
-  try { return readFileSync(path, 'utf8'); } catch (error) {
+  try {
+    const info = statSync(path);
+    if (info.isDirectory()) return null;
+    if (!info.isFile()) { skip(path, 'not a regular file'); return null; }
+    if (info.size > FILE_BYTES) { skip(path, `larger than ${FILE_BYTES} bytes`); return null; }
+    return readFileSync(path, 'utf8');
+  } catch (error) {
     if (!MISSING.has(error.code)) skip(path, error.code || error.message);
     return null;
   }
