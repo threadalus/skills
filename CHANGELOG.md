@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `crosstalk` scan: finds a rule whose forcing word and skill name sit on neighbouring lines.
 - `crosstalk` scan: reads only regular files up to 2 MB, and lists a device, a pipe, or a larger file under `NOT SCANNED`.
 - `skill-audit` skill: audits every skill Cursor, Claude Code, and Codex can load for invocation mismatches and duplicates, scores each skill, and gives a verdict without changing anything, with an inventory script and its tests.
+- `compute-wins` skill: finds where agents in a codebase ran short of CPU, RAM, or machine time, and opens one ranked pull request per fix, with a read-only history script and its tests.
 
 ### Changed
 
